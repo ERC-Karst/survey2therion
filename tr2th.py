@@ -7,6 +7,8 @@ This provides a parser for converting Toporobot file structures to therion
 """
 
 import datetime
+import re
+from itertools import takewhile
 import argparse
 from os.path import abspath, split, join, isfile
 from os import makedirs
@@ -19,11 +21,14 @@ from helpers.therion_classes import *
 from def_calc_splay_from_lrud import *
 
 
+# Matches a session comment line continuing a name too long for its team field. The line starts with a dash and ends with the number of the field
+_NAME_OVERFLOW = re.compile(r"-(.*)([12])")
+
 # A schema to split Toporobot lines. Toporobot works with a series of keys keys which are explained below.
 _LINETYPES = {  -6: ("cave_name", [0, 7, 13, 17, 21, 24, 25, 78]),
                 -5: ("entrance_fix", [0, 7, 13, 17, 21, 24, 36, 48, 60, 66, 72]),
                 -4: ("session_date", [0, 7, 13, 17, 21, 24, 32, 50, 64]),
-                -2: ("explo_date", [0, 7, 13, 17, 21, 24, 33, 49, 63]),
+                -2: ("explo_date", [0, 7, 13, 17, 21, 24, 33, 49, 63, 80]),
                 -3: ("unused", []),
                 -1: ("instrument_code", [0, 7, 13, 17, 21, 24, 32, 40, 48, 56, 64, 72, 80]),
                 0: ("measurement", [0, 6, 12, 16, 20, 24, 80]),
@@ -153,7 +158,7 @@ def parse_from_indices( line : str, key : int, verbose = False) -> tuple :
         _LINETYPES = {  -6: ("cave_name", [0, 7, 13, 17, 21, 24, 26, 78]),
                 -5: ("entrance_fix", [0, 7, 13, 17, 21, 24, 36, 48, 60, 66, 72]),
                 -4: ("session_date", [0, 7, 13, 17, 21, 24, 32, 50, 64]),
-                -2: ("explo_date", [0, 7, 13, 17, 21, 24, 33, 49, 63]),
+                -2: ("explo_date", [0, 7, 13, 17, 21, 24, 33, 49, 63, 80]),
                 -3: ("unused", []),
                 -1: ("instrument_code", [0, 7, 13, 17, 21, 24, 32, 40, 48, 56, 64, 72, 80]),
                 0: ("measurement", [0, 7, 13, 17, 21, 24, 80]),
@@ -314,35 +319,39 @@ def parse_series_measurements( parsed_data: list, series_key : int, equates: lis
                                    "survey_name": survey_name }
     return parsed_series_measurements
 
+def comment_lines(comments : list) -> dict :
+    """Return the lines of each comment in file order, keyed by the line type and the number they comment on"""
+    lines = {}
+    for entry in comments:
+        line_type = int(entry[0][0].strip("(").strip(" "))
+        number = entry[0][1].strip(" ")
+        lines.setdefault((str(line_type), number), []).append(entry[1][0].strip("\n"))
+    return lines
+
+def join_comment(lines : list) -> str :
+    """Join the lines of a comment. A line starting with a dash continues the word the line before ends with"""
+    text = lines[0]
+    for line in lines[1:]:
+        text += line[1:] if line.startswith("-") else " " + line
+    return text
+
 def parse_station_comments(comments : list) -> dict :
     """A function to parse all the data and extract station specific comments. 
 """    
     parsed_comments = {}
-    
-    for entry in comments:
-        survey = int(entry[0][0].strip("(").strip(" "))
-        if  survey >= 1:
-            comment = entry[1][0]
-            station = int(entry[0][1].strip(" "))
-  
-            parsed_comments[f"{station}@{survey}"] = comment.strip("\n")
+    for (line_type, number), lines in comment_lines(comments).items():
+        survey = int(line_type)
+        if survey >= 1:
+            parsed_comments[f"{int(number)}@{survey}"] = join_comment(lines)
     return parsed_comments
 
 def parse_instrument_code_comments(comments : list, instrument_codes: dict) -> dict :
-    """A function to parse all the data and extract station specific comments. 
+    """A function to parse all the data and extract instrument code specific comments. 
 """    
-    parsed_instrument_code_comments = {}
-    possible_keys = instrument_codes.keys()
-
-    for pos_key in possible_keys:
-        parsed_instrument_code_comments[pos_key] = " "
-        for entry in comments:
-            key = int(entry[0][0].strip("(").strip(" "))
-            instr_code = entry[0][1].strip(" ")
-            if  key == -1:
-                comment = entry[1][0]
-                parsed_instrument_code_comments[instr_code] = comment.strip("\n")
-                
+    parsed_instrument_code_comments = {code: " " for code in instrument_codes}
+    for (line_type, number), lines in comment_lines(comments).items():
+        if line_type == "-1":
+            parsed_instrument_code_comments[number] = join_comment(lines)
     return parsed_instrument_code_comments
 
 
@@ -469,7 +478,7 @@ def find_equates( parsed_data : list , tie_points : dict, instrument_codes: dict
                 equates.append((end_tie, end_station, 0))
     return equates
 
-def find_session_metadata(parsed_data : list) -> dict:
+def find_session_metadata(parsed_data : list, comments : list) -> dict:
     """ Loops over the parsed data and populates one dictionary with metadata
     Sessions, each with their unique key contain a date and surveyor. 
     In each measurement line, the fifth key is a lookup key to see who surveyed it and when.
@@ -478,6 +487,8 @@ def find_session_metadata(parsed_data : list) -> dict:
     ----------
     parsed_data : list
          A list of strings parsed according to their line type.
+    comments : list
+         The parsed comment lines.
 
     Returns
     -------
@@ -485,9 +496,11 @@ def find_session_metadata(parsed_data : list) -> dict:
         A dictionary containing metadata for each exploration key
         - "date": the string formatted survey date
         - "team": the list of surveyors. 
+        - "declination": the Therion declination, or "-" to let Therion compute it from the date and the position
     """
 
     session_metadata = {}
+    lines = comment_lines(comments)
 
     for entry in parsed_data:
         if entry[0][0] == "-2":
@@ -515,8 +528,11 @@ def find_session_metadata(parsed_data : list) -> dict:
                 print("there was an invalid date here.")
                 date = " "
             team = entry[1][1:3]
+            for overflow in takewhile(bool, (_NAME_OVERFLOW.fullmatch(line) for line in lines.get(("-2", entry[0][1]), []))):
+                team[int(overflow[2]) - 1] += overflow[1]
             session_metadata[entry[0][1]] = {"date": date, 
-                                             "team": team}
+                                             "team": team,
+                                             "declination": parse_declination(entry[1][3])}
             
     return session_metadata
 
@@ -668,6 +684,22 @@ def flag_surface_series(user_flags, series: dict, basedir: str, basename: str)->
 ### BEGIN FORMATTING
 
 # Formatting  functions below 
+def parse_declination(text : str) -> str:
+    """Return the Therion declination from the end of a session line. That part holds the declination mode, the declination in grads, a field we don't use and the colour.
+
+    Mode 0 is a declination entered by hand. Toporobot subtracts it from the azimuth, and 0.00 means none was entered. Mode 1 is computed by Toporobot from the date, so we let Therion compute it too. We do the same for a line too damaged to read.
+    """
+    fields = text.split()
+    try:
+        if len(fields) == 4 and fields[0] == "0" and float(fields[1]) != 0:
+            return f"{-float(fields[1])} grads"
+    except ValueError:
+        pass
+    return "-"
+
+def session_declination(session_metadata, key):
+    return session_metadata[key]["declination"] if key in session_metadata else "-"
+
 def format_surveyors_str(session_metadata, key):
     try:
         srv1, srv2 = session_metadata[key]["team"]
@@ -1161,6 +1193,15 @@ equate {station_data[0][0]} {station_data[1][0]}
 """
         
     elif len(shot_data)>= 1:
+        # a splay belongs to the session of the shot reaching its station, or else of the first shot leaving it
+        station_sessions = {}
+        for shot in shot_data:
+            station_sessions.setdefault(shot[0], shot[-2])
+        for shot in shot_data:
+            station_sessions[shot[1]] = shot[-2]
+        # Therion computes the declination unless told otherwise
+        declination = "-"
+
         session_key = shot_data[0][-2]
 
 
@@ -1200,16 +1241,9 @@ data normal from to length compass clino"""
                 if ik == inst_key:
                     lrud_entries += f"{_from}\t{str(abs(float(left)))}\t{str(abs(float(right)))}\t{str(abs(float(up)))}\t{str(abs(float(down)))}\n"
             
-            # subsample the stations from which we want the dimensions. 
-            for line in splay_shot_data:
-                _from, to, length, compass, clino, ik = line
-                if ik == inst_key:
-                    splay_entries += f"{_from}\t{to}\t{length}\t{compass}\t{clino}\n"
-
-            print(splay_entries)
 
             for c, line in enumerate(shot_data):
-                _from, to, length, compass, clino, _, ik = line
+                _from, to, length, compass, clino, session, ik = line
 
                 # add possibility to have back compass or backclino readings as well as nadiral angles for inclinations.
                 clino_code = float(instcodes[codes_key][1])
@@ -1218,15 +1252,19 @@ data normal from to length compass clino"""
                     clino = float(clino) 
                 elif clino_code == 359:
                     clino = float(clino)
-                if ik == inst_key:
+                if ik == inst_key and ((_from != to and c != len(shot_entries)-1) or c == len(shot_data)-1):
+                    if session_declination(session_metadata, session) != declination:
+                        declination = session_declination(session_metadata, session)
+                        shot_entries += f"declination {declination}\n"
+                    shot_entries += f"{_from}\t{to}\t{length}\t{compass}\t{clino}\n"
 
-                    if _from != to and c != len(shot_entries)-1:
-        
-                        shot_entries += f"{_from}\t{to}\t{length}\t{compass}\t{clino}\n"
-                        
-                    elif c == len(shot_data)-1:
-                        shot_entries += f"{_from}\t{to}\t{length}\t{compass}\t{clino}\n"
-                    
+            for line in splay_shot_data:
+                _from, to, length, compass, clino, ik = line
+                if ik == inst_key:
+                    if session_declination(session_metadata, station_sessions.get(_from)) != declination:
+                        declination = session_declination(session_metadata, station_sessions.get(_from))
+                        splay_entries += f"declination {declination}\n"
+                    splay_entries += f"{_from}\t{to}\t{length}\t{compass}\t{clino}\n"
                 
             if flag != "None":
                 data_entry_str += f"""
@@ -1475,7 +1513,7 @@ if __name__ == "__main__":
     TIES = find_tie_points(PARSED, SERIES_KEYS)
     EQUATES = find_equates(PARSED, TIES, PARSED_INST_CODES, inst_key_col=INST_KEY_COL)
     SERIES = parse_all_series(PARSED, SERIES_KEYS, EQUATES, PARSED_INST_CODES, inst_key_col=INST_KEY_COL)
-    SESSION_METADATA = find_session_metadata(PARSED)
+    SESSION_METADATA = find_session_metadata(PARSED, COMMENTS)
     PARSED_INST_CODE_COMMENTS = parse_instrument_code_comments(COMMENTS, INST_CODES)
     INST_CODES = flag_surface_inst_codes(INST_CODES, PARSED_INST_CODE_COMMENTS,USER_INST_FLAGS, OUTPUT_DIRECTORY, BASENAME)
     SERIES_FLAGS = flag_surface_series(USER_SERIES_FLAGS, SERIES, OUTPUT_DIRECTORY, BASENAME)

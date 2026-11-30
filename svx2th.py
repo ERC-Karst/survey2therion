@@ -474,16 +474,20 @@ def find_all_file_surveys(data):
     starts = []
     ends = []
     survey_names = []
+    # whether each open block is named, so the *end of an anonymous block is skipped too
+    open_blocks = []
     for c, line in enumerate(data):
-        # looking for starts and end lines of survex named surveys. anonymous surveys will be ignored and 
+        # looking for starts and end lines of survex named surveys. anonymous surveys will be ignored and
         # put into the same centreline.
-        
-        begin_args = command_args(line, "*begin")
-        if begin_args:
-            starts.append(c)
-            survey_names.append(begin_args[0].replace(".", "_"))
 
-        elif command_args(line, "*end") is not None:
+        begin_args = command_args(line, "*begin")
+        if begin_args is not None:
+            open_blocks.append(bool(begin_args))
+            if begin_args:
+                starts.append(c)
+                survey_names.append(begin_args[0].replace(".", "_"))
+
+        elif command_args(line, "*end") is not None and open_blocks and open_blocks.pop():
             ends.append(c)
 
     return starts, ends, survey_names
@@ -519,40 +523,56 @@ def parse_survey_hierarchy(starts, ends, names):
 
     return hierarchy
 
-def make_survey_data_list(data):
-    
-    starts, ends, names = find_all_file_surveys(data)
-    starts_ends = parse_survey_hierarchy(starts, ends, names)
+def find_date_switches(data):
+    """Return the line and the date of every *date. Each date is reversed and drops the first two digits of its year"""
+    switches = []
+    for c, line in enumerate(data):
+        if line.lower().strip("\t").strip(" ").startswith("*date"):
+            _match = re.findall(r"(?<=date\s).+", line.lower())[0].split(';')[0]
+            switches.append((c, ".".join(_match[2:].split(".")[::-1])))
+    return switches
 
-    # find the deepest level. 
-    max_level = max(starts_ends.keys())
-    survey_data_list = []
-    
-    for start, end in starts_ends[max_level].values():
-        # if both start and end indices exist we can plunge deeper.
-        if start is not None and end is not None:
-            survey_data = [elem for elem in data[start+1:end]]
-        else:
-            survey_data = data
+def date_in_force(dates, start, end):
+    """Return the date of the lines between start and end. That is their first date, or else the last date set before them"""
+    inherited = None
+    for line, date in dates:
+        if start < line < end:
+            return date
+        if line < start:
+            inherited = date
+    return inherited
 
-        survey_data_list.append(survey_data)
+def is_readings(line):
+    """Return true if the line is neither a comment nor a command, even after some indentation"""
+    unindented = line.strip(" ").strip("\t")
+    return not unindented.startswith((";", "*"))
 
-    return survey_data_list
+def parse_centrelines(data, start, end, strategies, units_switches, calibration_switches, expand_lrud, renaming):
+    """Every *begin and *end inside the survey starts a new centreline, because Survex scopes switches and dates to their block. A part without readings makes no centreline"""
+    # a file without *begin gives no start and end, and its survey is the whole file
+    first = -1 if start is None else start
+    last = len(data) if end is None else end
+    blocks = [c for c in range(first + 1, last) if command_args(data[c], "*begin") is not None or command_args(data[c], "*end") is not None]
+    boundaries = [first] + blocks + [last]
+    dates = find_date_switches(data)
 
-def find_survey_date(survey_data):
-     dates = []
-     for elem in survey_data:
-          if elem.lower().strip("\t").strip(" ").startswith("*date"):
-               _match = re.findall(r"(?<=date\s).+",elem.lower())[0].split(';')[0]
-               dates.append(".".join(_match[2:].split(".")[::-1]))
-               
-        #   elif elem.startswith("*DATE"):
-        #        _match = re.findall(r"(?<=DATE\s).+",elem)[0]
-        #        dates.append(".".join(_match[2:].split(".")[::-1]))
-     
-     if len(dates) == 0:
-          dates.append(None)
-     return dates
+    centrelines = []
+    for part_start, part_end in zip(boundaries, boundaries[1:]):
+        part_data = data[part_start + 1:part_end]
+        if any(line.strip() and is_readings(line) for line in part_data):
+            # part_start + 1 includes the *end closing the block before the part, so the switches of that block don't apply
+            scope = part_start + 1
+            centrelines.append(parse_survey_data(part_data,
+                                                 switches_in_scope(strategies, data, scope),
+                                                 switches_in_scope(units_switches, data, scope),
+                                                 switches_in_scope(calibration_switches, data, scope),
+                                                 date_in_force(switches_in_scope(dates, data, scope), part_start, part_end),
+                                                 part_start, part_end, expand_lrud, renaming))
+
+    add_original_names(centrelines, renaming)
+    for centreline in centrelines:
+        centreline.add_string_repr()
+    return centrelines
 
 def find_survey_strategy(data):
     possible_strategies = []
@@ -569,19 +589,12 @@ def last_unit_before(units_switches, quantities, end, default):
     units = [next(iter(switch.values())) for line, switch in units_switches if line < end and any(quantity in switch for quantity in quantities)]
     return units[-1] if units else default
 
-def parse_survey_data(survey_data, strategy_switches, units_switches, calibration_switches, start, end, expand_lrud, renaming):
-
-    # a file without *begin gives no start and end, and its survey data is the whole file
-    first_line = 0 if start is None else start + 1
-    if end is None:
-        end = len(survey_data)
+def parse_survey_data(survey_data, strategy_switches, units_switches, calibration_switches, date, start, end, expand_lrud, renaming):
+    """Parse the lines from the one after start to the one before end. Line numbers of switches count from the start of the file"""
+    first_line = start + 1
 
     newCentreline = th.Centreline()
-    date = find_survey_date(survey_data)[0]
-    if date is not None:
-        newCentreline.add_Date(date)
-    else:
-        newCentreline.add_Date(None)
+    newCentreline.add_Date(date)
     
     normal_strategy_switches = [elem for elem in strategy_switches if "normal" in elem[1].keys()]
     
@@ -653,7 +666,7 @@ def parse_survey_data(survey_data, strategy_switches, units_switches, calibratio
             datalines.append(th.LineFlag(" ".join(flag_args)))
         elif line.startswith(";"):
             datalines.append(th.CommentedLine(line.strip(";").strip("\n")))
-        elif not (line.strip(" ").strip("\t").startswith(";") or line.strip(" ").strip("\t").startswith("*")):
+        elif is_readings(line):
             # check the flags.
             
             if k < LRUD_start or LRUD_start == -1:
@@ -709,9 +722,6 @@ def parse_survey_data(survey_data, strategy_switches, units_switches, calibratio
     for commented_station in commented_stations:
         newCentreline.add_station_line(commented_station)
 
-    # each centreline is its own Therion survey
-    add_original_names([newCentreline], renaming)
-    newCentreline.add_string_repr()
     return newCentreline
 
 def switches_in_scope(switches, data, start):
@@ -729,8 +739,6 @@ def parse_top_level(hierarchy, data, max_lvl, strategies, units_switches, calibr
         toplevelname, start_end = elem
         
         toplevelSurvey = th.Survey(toplevelname, isTopLevel=True)
-
-        survey_data_list = make_survey_data_list(data)
 
         equates = find_equates(data, max_lvl, hierarchy)
         entrances = find_entrance(data)
@@ -752,26 +760,13 @@ def parse_top_level(hierarchy, data, max_lvl, strategies, units_switches, calibr
 
         if max_lvl == 0:
             start, end = hierarchy[max_lvl][toplevelSurvey.name]
-            scope_start = 0 if start is None else start
-            centreline = parse_survey_data(survey_data_list[0], 
-                                           switches_in_scope(strategies, data, scope_start), 
-                                           switches_in_scope(units_switches, data, scope_start), 
-                                           switches_in_scope(calibration_switches, data, scope_start), 
-                                           start, end, expand_lrud, renaming)
-            
-            toplevelSurvey.add_centrelines([centreline])
+            toplevelSurvey.centrelines.extend(parse_centrelines(data, start, end, strategies, units_switches, calibration_switches, expand_lrud, renaming))
 
         else:
-            for name, survey_data in zip(names, survey_data_list):
+            for name in names:
                 start, end = hierarchy[max_lvl][name]
-                centreline = parse_survey_data(survey_data, 
-                                               switches_in_scope(strategies, data, start), 
-                                               switches_in_scope(units_switches, data, start), 
-                                               switches_in_scope(calibration_switches, data, start), 
-                                               start, end, expand_lrud, renaming)
-
                 ChildSurvey = th.Survey(name)
-                ChildSurvey.add_centrelines([centreline])
+                ChildSurvey.centrelines.extend(parse_centrelines(data, start, end, strategies, units_switches, calibration_switches, expand_lrud, renaming))
                 ChildSurvey.add_string_repr()
             
                 toplevelSurvey.add_child(ChildSurvey)
@@ -855,7 +850,6 @@ def parse_datafile(input: str, crs: str, expand_lrud: bool, renaming: dict[str, 
     # ENTRANCES = find_entrance(DATA)
     # FIXES = find_fixes(DATA, MAX_LVL)
     # INPUTS = find_inputs(DATA)
-    # SURVEY_DATA_LIST = make_survey_data_list(DATA)
     # TOP_LEVEL_NAME = list(HIERARCHY[0].keys())[0]
     return parse_top_level(HIERARCHY, 
                            DATA, 
